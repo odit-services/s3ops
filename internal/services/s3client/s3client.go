@@ -68,6 +68,14 @@ type S3AdminClient interface {
 	UserExists(context.Context, string) (bool, error)
 	MakeUser(context.Context, string) (string, string, string, error)
 	RemoveUser(context.Context, string) error
+	// RotateCredentials rotates the secret key for an existing user.
+	// identifier is the provider-side user identifier (for MinIO/RustFS this
+	// equals the access key, for IONOS it is the IAM user ID).
+	// currentAccessKey is the access key currently stored in the user secret
+	// (for IONOS this is the S3 key ID that will be replaced).
+	// It returns the new access key and secret key. The identifier itself is
+	// stable across rotation for all backends.
+	RotateCredentials(ctx context.Context, identifier string, currentAccessKey string) (newAccessKey string, newSecretKey string, err error)
 	PolicyExists(context.Context, string) (bool, error)
 	MakePolicy(context.Context, string, string) error
 	UpdatePolicy(context.Context, string, string) error

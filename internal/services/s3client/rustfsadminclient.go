@@ -71,6 +71,7 @@ type rustfsAddServiceAccountReq struct {
 // rustfsUpdateServiceAccountReq matches the JSON body for POST /rustfs/admin/v3/update-service-account.
 type rustfsUpdateServiceAccountReq struct {
 	NewPolicy     *string `json:"newPolicy,omitempty"`
+	NewSecretKey  *string `json:"newSecretKey,omitempty"`
 	NewExpiration string  `json:"newExpiration"`
 }
 
@@ -291,6 +292,52 @@ func (c *RustfsAdminClient) RemoveUser(ctx context.Context, accessKey string) er
 	}
 	defer func() { _ = resp.Body.Close() }()
 	return checkStatus(resp, "delete-service-accounts")
+}
+
+// RotateCredentials generates a new secret key for the existing RustFS service
+// account and updates it in place via update-service-account. The access key
+// (and therefore the identifier) is stable across rotation; only the secret
+// key changes. The embedded session policy is preserved by the server when
+// only the secret key is updated.
+func (c *RustfsAdminClient) RotateCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
+	accessKey := currentAccessKey
+	if accessKey == "" {
+		accessKey = identifier
+	}
+
+	// Only the secret is rotated; keep the access key stable.
+	newSecretKey, err := generateRustfsSecretKey()
+	if err != nil {
+		return "", "", err
+	}
+
+	updateReq := rustfsUpdateServiceAccountReq{
+		NewSecretKey:  &newSecretKey,
+		NewExpiration: rustfsNeverExpires,
+	}
+	bodyBytes, err := json.Marshal(updateReq)
+	if err != nil {
+		return "", "", err
+	}
+
+	resp, err := c.doRequest(ctx, http.MethodPost, "/update-service-account?accessKey="+accessKey, bodyBytes)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if err := checkStatus(resp, "update-service-account"); err != nil {
+		return "", "", err
+	}
+
+	return accessKey, newSecretKey, nil
+}
+
+func generateRustfsSecretKey() (string, error) {
+	secretKey, err := gopassword.Generate(40, 10, 0, false, true)
+	if err != nil {
+		return "", err
+	}
+	return secretKey, nil
 }
 
 // PolicyExists returns true if the named canned policy exists.

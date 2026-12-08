@@ -60,6 +60,28 @@ func (c *MinioAdminClient) RemoveUser(ctx context.Context, accessKey string) err
 	return c.Client.RemoveUser(context.Background(), accessKey)
 }
 
+// RotateCredentials generates a new secret key for the existing MinIO user
+// and updates it in place. The access key (and therefore the identifier) is
+// stable across rotation; only the secret key changes. Policies attached to
+// the user are preserved by the server.
+func (c *MinioAdminClient) RotateCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
+	accessKey := currentAccessKey
+	if accessKey == "" {
+		accessKey = identifier
+	}
+
+	secretKey, err := gopassword.Generate(64, 20, 0, true, true)
+	if err != nil {
+		return "", "", err
+	}
+
+	if err := c.Client.AddUser(context.Background(), accessKey, secretKey); err != nil {
+		return "", "", err
+	}
+
+	return accessKey, secretKey, nil
+}
+
 func (c *MinioAdminClient) PolicyExists(ctx context.Context, policyName string) (bool, error) {
 	policies, err := c.Client.ListCannedPolicies(context.Background())
 	if err != nil {
