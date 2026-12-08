@@ -410,5 +410,116 @@ var _ = Describe("S3User Controller", Ordered, func() {
 				})
 			})
 		})
+		Describe("Testing credential rotation", func() {
+			When("rotationNonce is set on an existing s3user", func() {
+				var err error
+				var result ctrl.Result
+				var s3User s3oditservicesv1alpha1.S3User
+				var initialSecretKey string
+				var rotatedSecretKey string
+				nameSpacedName := types.NamespacedName{
+					Name:      "test-s3-user-rotate",
+					Namespace: "default",
+				}
+				BeforeAll(func() {
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					s3User = s3oditservicesv1alpha1.S3User{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      nameSpacedName.Name,
+							Namespace: nameSpacedName.Namespace,
+						},
+						Spec: s3oditservicesv1alpha1.S3UserSpec{
+							ServerRef: s3oditservicesv1alpha1.ServerReference{
+								Name:      s3Server.Name,
+								Namespace: s3Server.Namespace,
+							},
+						},
+					}
+					Expect(k8sClient.Create(ctx, &s3User)).To(Succeed())
+
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					initialSecretKey = string(secret.Data["secretKey"])
+					s3MockEnv.ExistingUsers = append(s3MockEnv.ExistingUsers, string(secret.Data["accessKey"]))
+
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+					s3User.Spec.RotationNonce = "rotate-1"
+					Expect(k8sClient.Update(ctx, &s3User)).To(Succeed())
+
+					result, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+					rotatedSecret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, rotatedSecret)).To(Succeed())
+					rotatedSecretKey = string(rotatedSecret.Data["secretKey"])
+				})
+
+				It("Should not return an error", func() {
+					Expect(err).ToNot(HaveOccurred())
+				})
+				It("should return a result with requeue set higher than 0", func() {
+					Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+				})
+				It("should set the last action to ROTATE", func() {
+					Expect(s3User.Status.LastAction).To(Equal(s3oditservicesv1alpha1.ActionRotate))
+				})
+				It("should record the observed rotation nonce", func() {
+					Expect(s3User.Status.ObservedRotationNonce).To(Equal("rotate-1"))
+				})
+				It("should record the rotation timestamp", func() {
+					Expect(s3User.Status.LastRotatedAt).ToNot(BeEmpty())
+				})
+				It("should change the secret key in the user secret", func() {
+					Expect(rotatedSecretKey).ToNot(BeEmpty())
+					Expect(rotatedSecretKey).ToNot(Equal(initialSecretKey))
+				})
+				It("Should call the rotate credentials function once", func() {
+					Expect(s3MockSpy.RotateCredentialsCalled).To(Equal(1))
+				})
+				It("Should never call the make user function for rotation", func() {
+					Expect(s3MockSpy.MakeUserCalled).To(Equal(0))
+				})
+			})
+
+			When("the same rotationNonce is reconciled again", func() {
+				var err error
+				var s3User s3oditservicesv1alpha1.S3User
+				BeforeAll(func() {
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					nameSpacedName := types.NamespacedName{
+						Name:      "test-s3-user-rotate",
+						Namespace: "default",
+					}
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+				})
+
+				It("Should not return an error", func() {
+					Expect(err).ToNot(HaveOccurred())
+				})
+				It("Should not rotate credentials again", func() {
+					Expect(s3MockSpy.RotateCredentialsCalled).To(Equal(0))
+				})
+				It("should keep the observed rotation nonce", func() {
+					Expect(s3User.Status.ObservedRotationNonce).To(Equal("rotate-1"))
+				})
+			})
+		})
 	})
 })
