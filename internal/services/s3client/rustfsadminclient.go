@@ -294,42 +294,50 @@ func (c *RustfsAdminClient) RemoveUser(ctx context.Context, accessKey string) er
 	return checkStatus(resp, "delete-service-accounts")
 }
 
-// RotateCredentials generates a new secret key for the existing RustFS service
-// account and updates it in place via update-service-account. The access key
-// (and therefore the identifier) is stable across rotation; only the secret
-// key changes. The embedded session policy is preserved by the server when
-// only the secret key is updated.
-func (c *RustfsAdminClient) RotateCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
+// ProvisionRotatedCredentials generates a new secret key for the existing
+// RustFS service account without touching backend state. The access key (and
+// therefore the identifier) is stable across rotation; only the secret key
+// changes.
+func (c *RustfsAdminClient) ProvisionRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
 	accessKey := currentAccessKey
 	if accessKey == "" {
 		accessKey = identifier
 	}
 
-	// Only the secret is rotated; keep the access key stable.
 	newSecretKey, err := generateRustfsSecretKey()
 	if err != nil {
 		return "", "", err
 	}
 
+	return accessKey, newSecretKey, nil
+}
+
+// ActivateRotatedCredentials updates the RustFS service account secret in
+// place via update-service-account. Retrying with the same values is
+// idempotent. The embedded session policy is preserved by the server when
+// only the secret key is updated.
+func (c *RustfsAdminClient) ActivateRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string, newAccessKey string, newSecretKey string) error {
 	updateReq := rustfsUpdateServiceAccountReq{
 		NewSecretKey:  &newSecretKey,
 		NewExpiration: rustfsNeverExpires,
 	}
 	bodyBytes, err := json.Marshal(updateReq)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 
-	resp, err := c.doRequest(ctx, http.MethodPost, "/update-service-account?accessKey="+accessKey, bodyBytes)
+	resp, err := c.doRequest(ctx, http.MethodPost, "/update-service-account?accessKey="+newAccessKey, bodyBytes)
 	if err != nil {
-		return "", "", err
+		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if err := checkStatus(resp, "update-service-account"); err != nil {
-		return "", "", err
-	}
+	return checkStatus(resp, "update-service-account")
+}
 
-	return accessKey, newSecretKey, nil
+// RevokeOldCredentials is a no-op for RustFS: the secret was updated in place
+// and there is nothing to revoke.
+func (c *RustfsAdminClient) RevokeOldCredentials(ctx context.Context, identifier string, oldAccessKey string, newAccessKey string) error {
+	return nil
 }
 
 func generateRustfsSecretKey() (string, error) {

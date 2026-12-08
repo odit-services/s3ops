@@ -35,7 +35,9 @@ type S3ClientMockSpy struct {
 	MakeUserCalled          int
 	UserExistsCalled        int
 	RemoveUserCalled        int
-	RotateCredentialsCalled int
+	ProvisionCalled         int
+	ActivateCalled          int
+	RevokeCalled            int
 	PolicyExistsCalled      int
 	MakePolicyCalled        int
 	UpdatePolicyCalled      int
@@ -187,8 +189,8 @@ func (c *S3AdminClientMocked) RemoveUser(ctx context.Context, accessKey string) 
 	return nil
 }
 
-func (c *S3AdminClientMocked) RotateCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
-	c.S3ClientMockSpy.RotateCredentialsCalled++
+func (c *S3AdminClientMocked) ProvisionRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
+	c.S3ClientMockSpy.ProvisionCalled++
 	if !c.CheckServerValid() {
 		return "", "", fmt.Errorf("invalid server")
 	}
@@ -200,6 +202,22 @@ func (c *S3AdminClientMocked) RotateCredentials(ctx context.Context, identifier 
 		return "", "", fmt.Errorf("missing identifier for rotation")
 	}
 	return accessKey, "mocked-rotated-secret-key", nil
+}
+
+func (c *S3AdminClientMocked) ActivateRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string, newAccessKey string, newSecretKey string) error {
+	c.S3ClientMockSpy.ActivateCalled++
+	if !c.CheckServerValid() {
+		return fmt.Errorf("invalid server")
+	}
+	return nil
+}
+
+func (c *S3AdminClientMocked) RevokeOldCredentials(ctx context.Context, identifier string, oldAccessKey string, newAccessKey string) error {
+	c.S3ClientMockSpy.RevokeCalled++
+	if !c.CheckServerValid() {
+		return fmt.Errorf("invalid server")
+	}
+	return nil
 }
 
 func (c *S3AdminClientMocked) PolicyExists(ctx context.Context, policyName string) (bool, error) {

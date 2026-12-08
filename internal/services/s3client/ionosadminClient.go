@@ -301,29 +301,41 @@ func (c *IonosAdminClient) deleteS3Key(userId string, keyId string) error {
 	return nil
 }
 
-// RotateCredentials creates a new S3 key for the existing IONOS IAM user and
-// deletes the previous key. The IAM user ID (identifier) is stable across
-// rotation; the access key changes because IONOS S3 keys are immutable.
-// The new key is created before the old key is deleted so there is no window
-// without a valid key. IONOS allows at most five keys per user, so rotation
-// fails if the quota is exhausted until stale keys are removed manually.
-func (c *IonosAdminClient) RotateCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
+// ProvisionRotatedCredentials creates a new S3 key for the existing IONOS IAM
+// user. The IAM user ID (identifier) is stable across rotation; the access
+// key changes because IONOS S3 keys are immutable. The old key stays valid
+// until RevokeOldCredentials runs. IONOS allows at most five keys per user,
+// so provisioning fails if the quota is exhausted until stale keys are
+// removed.
+func (c *IonosAdminClient) ProvisionRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
 	if identifier == "" {
 		return "", "", errors.New("ionos: missing user identifier for rotation")
 	}
 
-	newAccessKey, newSecretKey, err := c.createS3Key(identifier)
-	if err != nil {
-		return "", "", err
+	return c.createS3Key(identifier)
+}
+
+// ActivateRotatedCredentials is a no-op for IONOS: the provisioned S3 key is
+// active on creation.
+func (c *IonosAdminClient) ActivateRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string, newAccessKey string, newSecretKey string) error {
+	return nil
+}
+
+// RevokeOldCredentials deletes the previous IONOS S3 key after the switch.
+// A 404 is treated as success so retries stay idempotent when the old key was
+// already removed. The caller persists the new key before revoking, so a
+// revoke failure never loses track of the new credentials: the next retry
+// resumes at revocation instead of provisioning another key.
+func (c *IonosAdminClient) RevokeOldCredentials(ctx context.Context, identifier string, oldAccessKey string, newAccessKey string) error {
+	if oldAccessKey == "" || oldAccessKey == newAccessKey {
+		return nil
 	}
 
-	if currentAccessKey != "" && currentAccessKey != newAccessKey {
-		if err := c.deleteS3Key(identifier, currentAccessKey); err != nil {
-			return "", "", fmt.Errorf("ionos: rotated to new s3key %s but failed to delete old s3key %s: %w", newAccessKey, currentAccessKey, err)
-		}
+	if err := c.deleteS3Key(identifier, oldAccessKey); err != nil {
+		return fmt.Errorf("ionos: rotated to new s3key %s but failed to delete old s3key %s: %w", newAccessKey, oldAccessKey, err)
 	}
 
-	return newAccessKey, newSecretKey, nil
+	return nil
 }
 
 func (c *IonosAdminClient) RemoveUser(ctx context.Context, identifier string) error {
