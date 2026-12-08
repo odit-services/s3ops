@@ -16,7 +16,13 @@ A kubernetes operator to manage S3 resources.
 - S3Policy: A policy that can be attached to users
   - Actions: Create, Update, Delete
 - S3User: A user with access to the s3 backend
-  - Actions: Create, Delete, AttachPolicy
+  - Actions: Create, Delete, AttachPolicy, RotateCredentials
+    - Rotate by setting `spec.rotationNonce` to a new value (e.g. a timestamp):
+      `kubectl patch s3user my-user --type=merge -p '{"spec":{"rotationNonce":"2026-12-08T15:00:00Z"}}'`.
+      The operator updates the `<name>-s3creds` secret in place and records
+      `status.observedRotationNonce`/`status.lastRotatedAt`. The user identifier
+      stays stable; on IONOS the access key changes (S3 keys are immutable),
+      on MinIO/RustFS only the secret key changes.
 
 ### Supported Backends
 
