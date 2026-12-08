@@ -50,6 +50,16 @@ const (
 	secretDataKeyAccessKey   = "accessKey"
 	secretDataKeySecretKey   = "secretKey"
 	secretDataKeyIdentifier  = "identifier"
+	// Rotation bookkeeping keys in the user secret. Pending credentials are
+	// persisted before the backend switch so a retry resumes instead of
+	// provisioning again; applied credentials record the completed switch so
+	// a retry repairs only the status. Consumers must keep reading
+	// accessKey/secretKey/identifier.
+	secretDataKeyPendingAccessKey     = "pendingAccessKey"
+	secretDataKeyPendingSecretKey     = "pendingSecretKey"
+	secretDataKeyPendingRotationNonce = "pendingRotationNonce"
+	secretDataKeyAppliedRotationNonce = "appliedRotationNonce"
+	secretDataKeyAppliedRotatedAt     = "appliedRotatedAt"
 )
 
 // S3BucketReconciler reconciles a S3Bucket object

@@ -37,6 +37,14 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
+// s3UserCredentials holds the active credentials of an S3User as stored in
+// the user secret.
+type s3UserCredentials struct {
+	AccessKey  string
+	SecretKey  string
+	Identifier string
+}
+
 // S3UserReconciler reconciles a S3User object
 type S3UserReconciler struct {
 	client.Client
@@ -70,6 +78,170 @@ func (r *S3UserReconciler) HandleError(s3User *s3oditservicesv1alpha1.S3User, er
 	}
 	r.logger.Infow("Requeue s3User", "name", s3User.Name, "namespace", s3User.Namespace)
 	return ctrl.Result{RequeueAfter: 1 * time.Minute}, err
+}
+
+// mutateUserSecretData re-reads the user secret, applies mutate to its Data,
+// and writes it back. Re-reading keeps every write based on fresh state.
+func (r *S3UserReconciler) mutateUserSecretData(ctx context.Context, s3User *s3oditservicesv1alpha1.S3User, mutate func(map[string][]byte)) error {
+	current, err := getSecret(ctx, r.Client, s3User.Namespace, s3User.Status.SecretRef)
+	if err != nil {
+		return err
+	}
+	if current.Data == nil {
+		current.Data = map[string][]byte{}
+	}
+	mutate(current.Data)
+	current.StringData = nil
+	return r.Update(ctx, current)
+}
+
+// parseAppliedRotatedAt parses the rotation timestamp recorded in the secret.
+// It falls back to now when the value is missing or unparsable so status
+// repair never fails on a cosmetic field.
+func parseAppliedRotatedAt(raw string) *metav1.Time {
+	if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+		t := metav1.NewTime(parsed)
+		return &t
+	}
+	t := metav1.NewTime(time.Now())
+	return &t
+}
+
+// reconcileCredentialRotation runs a crash-safe credential rotation for the
+// requested spec.rotationNonce.
+//
+// Protocol (all backend calls idempotent, every step resumable):
+//  1. provision new credentials and persist them as pending* in the secret
+//     (active credentials untouched);
+//  2. activate them at the backend (MinIO/RustFS in-place, IONOS no-op);
+//  3. commit: switch the active secret keys and record applied* (pending kept);
+//  4. revoke the old backend credentials (IONOS delete, others no-op);
+//  5. finalize: clear pending* and record the nonce in the status.
+//
+// If the commit already happened (applied == nonce) only the status is
+// repaired. If pending credentials for the nonce exist, provisioning is
+// skipped so a retry never creates another backend credential.
+func (r *S3UserReconciler) reconcileCredentialRotation(ctx context.Context, s3User *s3oditservicesv1alpha1.S3User, s3AdminClient s3client.S3AdminClient, userCreds *s3UserCredentials) error {
+	nonce := s3User.Spec.RotationNonce
+	log := r.logger.With("name", s3User.Name, "namespace", s3User.Namespace, "rotationNonce", nonce)
+
+	identifier := userCreds.Identifier
+	if identifier == "" {
+		identifier = s3User.Status.UserIdentifier
+	}
+	if identifier == "" {
+		identifier = userCreds.AccessKey
+	}
+	oldAccessKey := userCreds.AccessKey
+
+	current, err := getSecret(ctx, r.Client, s3User.Namespace, s3User.Status.SecretRef)
+	if err != nil {
+		return err
+	}
+	data := current.Data
+	if data == nil {
+		data = map[string][]byte{}
+	}
+	pendingNonce := string(data[secretDataKeyPendingRotationNonce])
+	appliedNonce := string(data[secretDataKeyAppliedRotationNonce])
+
+	// The switch already happened earlier; only the status update was lost.
+	if pendingNonce != nonce && appliedNonce == nonce {
+		log.Infow("Rotation already committed, repairing status")
+		s3User.Status.ObservedRotationNonce = nonce
+		s3User.Status.LastRotatedAt = parseAppliedRotatedAt(string(data[secretDataKeyAppliedRotatedAt]))
+		s3User.Status.LastAction = s3oditservicesv1alpha1.ActionRotate
+		if s3User.Status.UserIdentifier == "" {
+			s3User.Status.UserIdentifier = identifier
+		}
+		userCreds.AccessKey = string(data[secretDataKeyAccessKey])
+		userCreds.SecretKey = string(data[secretDataKeySecretKey])
+		userCreds.Identifier = identifier
+		return r.Status().Update(ctx, s3User)
+	}
+
+	var newAccessKey, newSecretKey string
+	if pendingNonce == nonce && string(data[secretDataKeyPendingAccessKey]) != "" && string(data[secretDataKeyPendingSecretKey]) != "" {
+		log.Infow("Resuming rotation from persisted pending credentials")
+		newAccessKey = string(data[secretDataKeyPendingAccessKey])
+		newSecretKey = string(data[secretDataKeyPendingSecretKey])
+	} else {
+		// Best-effort cleanup of stale pending credentials from an older,
+		// never-finished rotation (e.g. an orphaned IONOS key). A failure
+		// only logs: provisioning still decides whether quota allows it.
+		if staleAK := string(data[secretDataKeyPendingAccessKey]); staleAK != "" && pendingNonce != "" {
+			if err := s3AdminClient.RevokeOldCredentials(ctx, identifier, staleAK, oldAccessKey); err != nil {
+				log.Warnw("Failed to clean up stale pending credentials", "error", err)
+			}
+		}
+
+		log.Infow("Provisioning rotated S3User credentials")
+		newAccessKey, newSecretKey, err = s3AdminClient.ProvisionRotatedCredentials(ctx, identifier, oldAccessKey)
+		if err != nil {
+			return err
+		}
+		if err := r.mutateUserSecretData(ctx, s3User, func(data map[string][]byte) {
+			data[secretDataKeyPendingAccessKey] = []byte(newAccessKey)
+			data[secretDataKeyPendingSecretKey] = []byte(newSecretKey)
+			data[secretDataKeyPendingRotationNonce] = []byte(nonce)
+		}); err != nil {
+			return err
+		}
+		data[secretDataKeyPendingAccessKey] = []byte(newAccessKey)
+		data[secretDataKeyPendingSecretKey] = []byte(newSecretKey)
+		data[secretDataKeyPendingRotationNonce] = []byte(nonce)
+	}
+
+	// Commit the switch if it has not happened yet. Re-running the commit
+	// writes the same values, so retries are safe.
+	appliedAtStr := string(data[secretDataKeyAppliedRotatedAt])
+	if appliedNonce != nonce || string(data[secretDataKeyAccessKey]) != newAccessKey || string(data[secretDataKeySecretKey]) != newSecretKey {
+		if err := s3AdminClient.ActivateRotatedCredentials(ctx, identifier, oldAccessKey, newAccessKey, newSecretKey); err != nil {
+			return err
+		}
+		appliedAtStr = time.Now().UTC().Format(time.RFC3339)
+		if err := r.mutateUserSecretData(ctx, s3User, func(data map[string][]byte) {
+			data[secretDataKeyAccessKey] = []byte(newAccessKey)
+			data[secretDataKeySecretKey] = []byte(newSecretKey)
+			data[secretDataKeyAppliedRotationNonce] = []byte(nonce)
+			data[secretDataKeyAppliedRotatedAt] = []byte(appliedAtStr)
+		}); err != nil {
+			return err
+		}
+	}
+
+	// Revoke the old backend credentials. The new credentials are persisted
+	// (pending and active), so a failure only retries the revocation and
+	// never provisions another credential.
+	if err := s3AdminClient.RevokeOldCredentials(ctx, identifier, oldAccessKey, newAccessKey); err != nil {
+		return fmt.Errorf("rotation of %q to new credentials succeeded but revoking the old credentials failed: %w", nonce, err)
+	}
+
+	if err := r.mutateUserSecretData(ctx, s3User, func(data map[string][]byte) {
+		delete(data, secretDataKeyPendingAccessKey)
+		delete(data, secretDataKeyPendingSecretKey)
+		delete(data, secretDataKeyPendingRotationNonce)
+	}); err != nil {
+		return err
+	}
+
+	userCreds.AccessKey = newAccessKey
+	userCreds.SecretKey = newSecretKey
+	userCreds.Identifier = identifier
+
+	s3User.Status.ObservedRotationNonce = nonce
+	s3User.Status.LastRotatedAt = parseAppliedRotatedAt(appliedAtStr)
+	s3User.Status.LastAction = s3oditservicesv1alpha1.ActionRotate
+	// Keep UserIdentifier/ProviderMeta stable: the identifier does not
+	// change across rotation for any backend.
+	if s3User.Status.UserIdentifier == "" {
+		s3User.Status.UserIdentifier = identifier
+	}
+	if err := r.Status().Update(ctx, s3User); err != nil {
+		return err
+	}
+	log.Infow("S3User credentials rotated")
+	return nil
 }
 
 // +kubebuilder:rbac:groups=s3.odit.services,resources=s3users,verbs=get;list;watch;create;update;patch;delete
@@ -130,11 +302,7 @@ func (r *S3UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	}
 
 	var secret *corev1.Secret
-	var userCreds struct {
-		AccessKey  string
-		SecretKey  string
-		Identifier string
-	}
+	var userCreds s3UserCredentials
 	if s3User.Status.SecretRef != "" {
 		secret, err = getSecret(ctx, r.Client, s3User.Namespace, s3User.Status.SecretRef)
 		if err != nil {
@@ -146,11 +314,7 @@ func (r *S3UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 				return r.HandleError(s3User, err)
 			}
 		} else {
-			userCreds = struct {
-				AccessKey  string
-				SecretKey  string
-				Identifier string
-			}{
+			userCreds = s3UserCredentials{
 				AccessKey:  string(secret.Data[secretDataKeyAccessKey]),
 				SecretKey:  string(secret.Data[secretDataKeySecretKey]),
 				Identifier: string(secret.Data[secretDataKeyIdentifier]),
@@ -393,61 +557,10 @@ func (r *S3UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			return r.HandleError(s3User, fmt.Errorf("rotation requested but user secret %q is missing", s3User.Status.SecretRef))
 		}
 
-		r.logger.Infow("Rotating S3User credentials", "name", req.Name, "namespace", req.Namespace, "rotationNonce", s3User.Spec.RotationNonce)
-		s3User.Status.LastAction = s3oditservicesv1alpha1.ActionRotate
-		if err = r.Status().Update(ctx, s3User); err != nil {
-			r.logger.Errorw("Failed to update S3User resource status", "name", req.Name, "namespace", req.Namespace, "error", err)
-			return r.HandleError(s3User, err)
-		}
-
-		identifier := userCreds.Identifier
-		if identifier == "" {
-			identifier = s3User.Status.UserIdentifier
-		}
-		if identifier == "" {
-			identifier = userCreds.AccessKey
-		}
-
-		newAccessKey, newSecretKey, err := s3AdminClient.RotateCredentials(ctx, identifier, userCreds.AccessKey)
-		if err != nil {
+		if err := r.reconcileCredentialRotation(ctx, s3User, s3AdminClient, &userCreds); err != nil {
 			r.logger.Errorw("Failed to rotate user credentials", "name", req.Name, "namespace", req.Namespace, "error", err)
 			return r.HandleError(s3User, err)
 		}
-
-		rotatedSecret := &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      secret.Name,
-				Namespace: secret.Namespace,
-			},
-			StringData: map[string]string{
-				secretDataKeyAccessKey:  newAccessKey,
-				secretDataKeySecretKey:  newSecretKey,
-				secretDataKeyIdentifier: identifier,
-			},
-		}
-		if err = upsertSecret(ctx, r.Client, rotatedSecret); err != nil {
-			r.logger.Errorw("Failed to upsert rotated secret for S3User", "name", req.Name, "namespace", req.Namespace, "error", err)
-			return r.HandleError(s3User, err)
-		}
-
-		userCreds.AccessKey = newAccessKey
-		userCreds.SecretKey = newSecretKey
-		userCreds.Identifier = identifier
-		secret = rotatedSecret
-
-		now := time.Now().Format(time.RFC3339)
-		s3User.Status.ObservedRotationNonce = s3User.Spec.RotationNonce
-		s3User.Status.LastRotatedAt = now
-		// Keep UserIdentifier/ProviderMeta stable: the identifier does not
-		// change across rotation for any backend.
-		if s3User.Status.UserIdentifier == "" {
-			s3User.Status.UserIdentifier = identifier
-		}
-		if err = r.Status().Update(ctx, s3User); err != nil {
-			r.logger.Errorw("Failed to persist rotation status", "name", req.Name, "namespace", req.Namespace, "error", err)
-			return r.HandleError(s3User, err)
-		}
-		r.logger.Infow("S3User credentials rotated", "name", req.Name, "namespace", req.Namespace, "rotationNonce", s3User.Spec.RotationNonce)
 	}
 
 	// For Ionos servers, policies are created and managed by the S3Bucket controller
