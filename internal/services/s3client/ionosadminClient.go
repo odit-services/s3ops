@@ -250,8 +250,8 @@ func (c *IonosAdminClient) MakeUser(ctx context.Context, name string) (string, s
 }
 
 // createS3Key provisions a new S3 key pair for the given IAM user.
-func (c *IonosAdminClient) createS3Key(userId string) (string, string, error) {
-	req, err := http.NewRequest("POST", fmt.Sprintf("%s/um/users/%s/s3keys", c.ApiUrl, userId), nil)
+func (c *IonosAdminClient) createS3Key(ctx context.Context, userId string) (string, string, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/um/users/%s/s3keys", c.ApiUrl, userId), nil)
 	if err != nil {
 		return "", "", err
 	}
@@ -278,8 +278,8 @@ func (c *IonosAdminClient) createS3Key(userId string) (string, string, error) {
 // deleteS3Key removes a single S3 key from the given IAM user. A 404 is
 // treated as success so rotation stays idempotent when the old key was
 // already removed externally.
-func (c *IonosAdminClient) deleteS3Key(userId string, keyId string) error {
-	req, err := http.NewRequest("DELETE", fmt.Sprintf("%s/um/users/%s/s3keys/%s", c.ApiUrl, userId, keyId), nil)
+func (c *IonosAdminClient) deleteS3Key(ctx context.Context, userId string, keyId string) error {
+	req, err := http.NewRequestWithContext(ctx, "DELETE", fmt.Sprintf("%s/um/users/%s/s3keys/%s", c.ApiUrl, userId, keyId), nil)
 	if err != nil {
 		return err
 	}
@@ -301,6 +301,47 @@ func (c *IonosAdminClient) deleteS3Key(userId string, keyId string) error {
 	return nil
 }
 
+// ionosS3KeysResponse mirrors the collection returned by
+// GET /um/users/{userId}/s3keys (only the key IDs are needed here).
+type ionosS3KeysResponse struct {
+	Items []struct {
+		Id string `json:"id"`
+	} `json:"items"`
+}
+
+// ListS3KeyIDs returns the IDs of all S3 keys of the given IAM user. It is
+// used to detect keys that may have been orphaned by an interrupted rotation.
+func (c *IonosAdminClient) ListS3KeyIDs(ctx context.Context, userId string) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("%s/um/users/%s/s3keys?depth=1", c.ApiUrl, userId), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.ApiToken)
+
+	resp, err := c.HttpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, errors.New("failed to list s3keys: " + resp.Status + " for user " + userId)
+	}
+
+	var keys ionosS3KeysResponse
+	if err := json.NewDecoder(resp.Body).Decode(&keys); err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, 0, len(keys.Items))
+	for _, item := range keys.Items {
+		if item.Id != "" {
+			ids = append(ids, item.Id)
+		}
+	}
+	return ids, nil
+}
+
 // ProvisionRotatedCredentials creates a new S3 key for the existing IONOS IAM
 // user. The IAM user ID (identifier) is stable across rotation; the access
 // key changes because IONOS S3 keys are immutable. The old key stays valid
@@ -312,7 +353,7 @@ func (c *IonosAdminClient) ProvisionRotatedCredentials(ctx context.Context, iden
 		return "", "", errors.New("ionos: missing user identifier for rotation")
 	}
 
-	return c.createS3Key(identifier)
+	return c.createS3Key(ctx, identifier)
 }
 
 // ActivateRotatedCredentials is a no-op for IONOS: the provisioned S3 key is
@@ -331,7 +372,7 @@ func (c *IonosAdminClient) RevokeOldCredentials(ctx context.Context, identifier 
 		return nil
 	}
 
-	if err := c.deleteS3Key(identifier, oldAccessKey); err != nil {
+	if err := c.deleteS3Key(ctx, identifier, oldAccessKey); err != nil {
 		return fmt.Errorf("ionos: rotated to new s3key %s but failed to delete old s3key %s: %w", newAccessKey, oldAccessKey, err)
 	}
 

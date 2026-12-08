@@ -58,8 +58,15 @@ const (
 	secretDataKeyPendingAccessKey     = "pendingAccessKey"
 	secretDataKeyPendingSecretKey     = "pendingSecretKey"
 	secretDataKeyPendingRotationNonce = "pendingRotationNonce"
+	secretDataKeyPendingOldAccessKey  = "pendingOldAccessKey"
 	secretDataKeyAppliedRotationNonce = "appliedRotationNonce"
 	secretDataKeyAppliedRotatedAt     = "appliedRotatedAt"
+	secretDataKeyAppliedOldAccessKey  = "appliedOldAccessKey"
+	// Provisioning marker: written before provisioning a rotation. If a retry
+	// still sees the marker without pending credentials, a previous
+	// provisioning attempt may have orphaned backend credentials (e.g. an
+	// IONOS key created but never persisted).
+	secretDataKeyProvisioningRotationNonce = "provisioningRotationNonce"
 )
 
 // S3BucketReconciler reconciles a S3Bucket object

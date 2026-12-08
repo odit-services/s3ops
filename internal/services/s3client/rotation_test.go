@@ -193,6 +193,53 @@ func TestIonosProvisionCreatesKey(t *testing.T) {
 	}
 }
 
+func TestIonosListS3KeyIDs(t *testing.T) {
+	const userID = "user-123"
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/um/users/"+userID+"/s3keys" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer test-token" {
+			t.Fatalf("expected Bearer auth header, got %q", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[{"id":"key-1"},{"id":"key-2"},{"id":""}]}`))
+	}))
+	defer server.Close()
+
+	client := &IonosAdminClient{
+		HttpClient: server.Client(),
+		ApiUrl:     server.URL,
+		ApiToken:   "test-token",
+	}
+
+	ids, err := client.ListS3KeyIDs(t.Context(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[0] != "key-1" || ids[1] != "key-2" {
+		t.Fatalf("unexpected key IDs: %q", ids)
+	}
+}
+
+func TestIonosListS3KeyIDsFailsOnError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	client := &IonosAdminClient{
+		HttpClient: server.Client(),
+		ApiUrl:     server.URL,
+		ApiToken:   "test-token",
+	}
+
+	if _, err := client.ListS3KeyIDs(t.Context(), "user-123"); err == nil {
+		t.Fatal("expected error for HTTP 500")
+	}
+}
+
 func TestIonosProvisionFailsWithoutIdentifier(t *testing.T) {
 	client := &IonosAdminClient{
 		HttpClient: http.DefaultClient,
