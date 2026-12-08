@@ -355,6 +355,20 @@ spec:
                 items:
                   type: string
                 type: array
+              rotationNonce:
+                description: |-
+                  RotationNonce triggers a credential rotation when set to a non-empty
+                  value that differs from status.observedRotationNonce.
+                  Set it to a new value (e.g. a timestamp) to rotate the accessKey/secretKey
+                  stored in the user secret. The operator updates the secret in place and
+                  records the nonce in status.observedRotationNonce on success.
+                  An empty value never triggers a rotation. If set on a brand-new user,
+                  the rotation runs on a subsequent reconcile once the user exists.
+                  Clearing the nonce prevents new rotations, but an in-flight rotation
+                  still completes: the backend may already have switched, so converging
+                  the secret is the only safe outcome. Setting an older value triggers
+                  a rotation for that value again.
+                type: string
               serverRef:
                 properties:
                   name:
@@ -380,6 +394,11 @@ spec:
               lastMessage:
                 type: string
               lastReconcileTime:
+                type: string
+              lastRotatedAt:
+                format: date-time
+                type: string
+              observedRotationNonce:
                 type: string
               providerMeta:
                 type: string
