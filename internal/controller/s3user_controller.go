@@ -56,8 +56,12 @@ func (r *S3UserReconciler) HandleError(s3User *s3oditservicesv1alpha1.S3User, er
 			LastReconcileTime: time.Now().Format(time.RFC3339),
 			CurrentRetries:    s3User.Status.CurrentRetries + 1,
 		},
-		SecretRef: s3User.Status.SecretRef,
-		Created:   s3User.Status.Created,
+		SecretRef:             s3User.Status.SecretRef,
+		Created:               s3User.Status.Created,
+		ProviderMeta:          s3User.Status.ProviderMeta,
+		UserIdentifier:        s3User.Status.UserIdentifier,
+		ObservedRotationNonce: s3User.Status.ObservedRotationNonce,
+		LastRotatedAt:         s3User.Status.LastRotatedAt,
 	}
 	updateErr := r.Status().Update(context.Background(), s3User)
 	if updateErr != nil {
@@ -97,8 +101,12 @@ func (r *S3UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			LastReconcileTime: time.Now().Format(time.RFC3339),
 			CurrentRetries:    s3User.Status.CurrentRetries,
 		},
-		SecretRef: s3User.Status.SecretRef,
-		Created:   s3User.Status.Created,
+		SecretRef:             s3User.Status.SecretRef,
+		Created:               s3User.Status.Created,
+		ProviderMeta:          s3User.Status.ProviderMeta,
+		UserIdentifier:        s3User.Status.UserIdentifier,
+		ObservedRotationNonce: s3User.Status.ObservedRotationNonce,
+		LastRotatedAt:         s3User.Status.LastRotatedAt,
 	}
 	err = r.Status().Update(ctx, s3User)
 	if err != nil {
@@ -379,6 +387,69 @@ func (r *S3UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 	}
 
+	if userExists && s3User.DeletionTimestamp == nil && s3User.Spec.RotationNonce != "" && s3User.Spec.RotationNonce != s3User.Status.ObservedRotationNonce {
+		if secret == nil {
+			r.logger.Errorw("Rotation requested but user secret is missing", "name", req.Name, "namespace", req.Namespace, "rotationNonce", s3User.Spec.RotationNonce)
+			return r.HandleError(s3User, fmt.Errorf("rotation requested but user secret %q is missing", s3User.Status.SecretRef))
+		}
+
+		r.logger.Infow("Rotating S3User credentials", "name", req.Name, "namespace", req.Namespace, "rotationNonce", s3User.Spec.RotationNonce)
+		s3User.Status.LastAction = s3oditservicesv1alpha1.ActionRotate
+		if err = r.Status().Update(ctx, s3User); err != nil {
+			r.logger.Errorw("Failed to update S3User resource status", "name", req.Name, "namespace", req.Namespace, "error", err)
+			return r.HandleError(s3User, err)
+		}
+
+		identifier := userCreds.Identifier
+		if identifier == "" {
+			identifier = s3User.Status.UserIdentifier
+		}
+		if identifier == "" {
+			identifier = userCreds.AccessKey
+		}
+
+		newAccessKey, newSecretKey, err := s3AdminClient.RotateCredentials(ctx, identifier, userCreds.AccessKey)
+		if err != nil {
+			r.logger.Errorw("Failed to rotate user credentials", "name", req.Name, "namespace", req.Namespace, "error", err)
+			return r.HandleError(s3User, err)
+		}
+
+		rotatedSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      secret.Name,
+				Namespace: secret.Namespace,
+			},
+			StringData: map[string]string{
+				secretDataKeyAccessKey:  newAccessKey,
+				secretDataKeySecretKey:  newSecretKey,
+				secretDataKeyIdentifier: identifier,
+			},
+		}
+		if err = upsertSecret(ctx, r.Client, rotatedSecret); err != nil {
+			r.logger.Errorw("Failed to upsert rotated secret for S3User", "name", req.Name, "namespace", req.Namespace, "error", err)
+			return r.HandleError(s3User, err)
+		}
+
+		userCreds.AccessKey = newAccessKey
+		userCreds.SecretKey = newSecretKey
+		userCreds.Identifier = identifier
+		secret = rotatedSecret
+
+		now := time.Now().Format(time.RFC3339)
+		s3User.Status.ObservedRotationNonce = s3User.Spec.RotationNonce
+		s3User.Status.LastRotatedAt = now
+		// Keep UserIdentifier/ProviderMeta stable: the identifier does not
+		// change across rotation for any backend.
+		if s3User.Status.UserIdentifier == "" {
+			s3User.Status.UserIdentifier = identifier
+		}
+		if err = r.Status().Update(ctx, s3User); err != nil {
+			r.logger.Errorw("Failed to persist rotation status", "name", req.Name, "namespace", req.Namespace, "error", err)
+			return r.HandleError(s3User, err)
+		}
+		r.logger.Infow("S3User credentials rotated", "name", req.Name, "namespace", req.Namespace, "rotationNonce", s3User.Spec.RotationNonce)
+	}
+
 	// For Ionos servers, policies are created and managed by the S3Bucket controller
 	// Skip policy processing for Ionos servers
 	if s3AdminClient.GetType() == s3client.ServerTypeIonos {
@@ -423,8 +494,12 @@ func (r *S3UserReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 			LastReconcileTime: time.Now().Format(time.RFC3339),
 			CurrentRetries:    0,
 		},
-		SecretRef: s3User.Status.SecretRef,
-		Created:   true,
+		SecretRef:             s3User.Status.SecretRef,
+		Created:               true,
+		ProviderMeta:          s3User.Status.ProviderMeta,
+		UserIdentifier:        s3User.Status.UserIdentifier,
+		ObservedRotationNonce: s3User.Status.ObservedRotationNonce,
+		LastRotatedAt:         s3User.Status.LastRotatedAt,
 	}
 	err = r.Status().Update(ctx, s3User)
 	if err != nil {
