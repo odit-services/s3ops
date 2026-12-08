@@ -68,6 +68,27 @@ type S3AdminClient interface {
 	UserExists(context.Context, string) (bool, error)
 	MakeUser(context.Context, string) (string, string, string, error)
 	RemoveUser(context.Context, string) error
+	// ProvisionRotatedCredentials prepares new credentials for a rotation without
+	// invalidating the current ones where the backend allows it.
+	// identifier is the provider-side user identifier (for MinIO/RustFS this
+	// equals the access key, for IONOS it is the IAM user ID).
+	// currentAccessKey is the access key currently stored in the user secret
+	// (for IONOS this is the S3 key ID that will be replaced).
+	// It returns the new access key and secret key. The identifier itself is
+	// stable across rotation for all backends.
+	// MinIO/RustFS generate the new secret locally and touch no backend state,
+	// so provisioning is side-effect free. IONOS creates a new S3 key
+	// server-side; the old key stays valid until RevokeOldCredentials runs.
+	ProvisionRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string) (newAccessKey string, newSecretKey string, err error)
+	// ActivateRotatedCredentials switches the backend to previously provisioned
+	// credentials. It must be idempotent: retrying with the same values is a
+	// no-op. MinIO/RustFS update the secret in place; the access key is stable.
+	// IONOS is a no-op because the provisioned key is active on creation.
+	ActivateRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string, newAccessKey string, newSecretKey string) error
+	// RevokeOldCredentials removes the previous credentials after the switch.
+	// It must be idempotent: already-removed credentials are ignored.
+	// MinIO/RustFS are no-ops (in-place update). IONOS deletes the old S3 key.
+	RevokeOldCredentials(ctx context.Context, identifier string, oldAccessKey string, newAccessKey string) error
 	PolicyExists(context.Context, string) (bool, error)
 	MakePolicy(context.Context, string, string) error
 	UpdatePolicy(context.Context, string, string) error

@@ -32,17 +32,34 @@ type S3UserSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default={}
 	PolicyRefs []string `json:"policyRefs" yaml:"policyRefs"`
+
+	// +Optional
+	// +kubebuilder:validation:Optional
+	// RotationNonce triggers a credential rotation when set to a non-empty
+	// value that differs from status.observedRotationNonce.
+	// Set it to a new value (e.g. a timestamp) to rotate the accessKey/secretKey
+	// stored in the user secret. The operator updates the secret in place and
+	// records the nonce in status.observedRotationNonce on success.
+	// An empty value never triggers a rotation. If set on a brand-new user,
+	// the rotation runs on a subsequent reconcile once the user exists.
+	// Clearing the nonce prevents new rotations, but an in-flight rotation
+	// still completes: the backend may already have switched, so converging
+	// the secret is the only safe outcome. Setting an older value triggers
+	// a rotation for that value again.
+	RotationNonce string `json:"rotationNonce,omitempty" yaml:"rotationNonce,omitempty"`
 }
 
 // S3UserStatus defines the observed state of S3User
 type S3UserStatus struct {
 	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
 	// Important: Run "make" to regenerate code after modifying this file
-	CrStatus       `json:",inline" yaml:",inline"`
-	Created        bool   `json:"created,omitempty"`
-	SecretRef      string `json:"secretRef,omitempty"`
-	ProviderMeta   string `json:"providerMeta,omitempty" yaml:"providerMeta,omitempty"` // This can be used to store provider-specific metadata, like user ID or ARN
-	UserIdentifier string `json:"userIdentifier,omitempty"`                             // This can be used to store a unique identifier for the user, like an email or username
+	CrStatus              `json:",inline" yaml:",inline"`
+	Created               bool         `json:"created,omitempty"`
+	SecretRef             string       `json:"secretRef,omitempty"`
+	ProviderMeta          string       `json:"providerMeta,omitempty" yaml:"providerMeta,omitempty"` // This can be used to store provider-specific metadata, like user ID or ARN
+	UserIdentifier        string       `json:"userIdentifier,omitempty"`                             // This can be used to store a unique identifier for the user, like an email or username
+	ObservedRotationNonce string       `json:"observedRotationNonce,omitempty"`
+	LastRotatedAt         *metav1.Time `json:"lastRotatedAt,omitempty"`
 }
 
 // +kubebuilder:webhook:path=/validate-s3-odit-services-v1alpha1-s3user,mutating=false,failurePolicy=fail,sideEffects=None,groups=s3.odit.services,resources=s3users,verbs=create;update,versions=v1alpha1,name=vs3user.s3.odit.services,admissionReviewVersions=v1

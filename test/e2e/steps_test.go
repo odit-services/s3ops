@@ -24,6 +24,11 @@ type suiteState struct {
 	bucketCRs []namespacedName
 	policyCRs []namespacedName
 	userCRs   []namespacedName
+	// rotationNonce is the nonce used by iRotateTheUserCredentials;
+	// oldAccessKey/oldSecretKey hold the pre-rotation credentials.
+	rotationNonce string
+	oldAccessKey  string
+	oldSecretKey  string
 }
 
 type namespacedName struct {
@@ -379,6 +384,89 @@ func (s *suiteState) userCredentials(ctx context.Context, userCRName string) (st
 		return "", "", err
 	}
 	return accessKey, secretKey, nil
+}
+
+// iRotateTheUserCredentials records the current credentials and triggers a
+// rotation by patching a unique rotationNonce onto the S3User.
+func (s *suiteState) iRotateTheUserCredentials(ctx context.Context) error {
+	if len(s.userCRs) == 0 {
+		return fmt.Errorf("no user was created")
+	}
+	name := s.userCRs[len(s.userCRs)-1].name
+	oldAccessKey, oldSecretKey, err := s.userCredentials(ctx, name)
+	if err != nil {
+		return fmt.Errorf("pre-rotation credentials: %w", err)
+	}
+	if oldAccessKey == "" || oldSecretKey == "" {
+		return fmt.Errorf("pre-rotation credentials are empty")
+	}
+	s.oldAccessKey = oldAccessKey
+	s.oldSecretKey = oldSecretKey
+	s.rotationNonce = fmt.Sprintf("e2e-rotate-%s", testRunID)
+
+	patch := fmt.Sprintf(`{"spec":{"rotationNonce":%s}}`, jsonString(s.rotationNonce))
+	if _, err := command(ctx, "kubectl", "-n", e2eNamespace, "patch", "s3user", name, "--type=merge", "-p", patch); err != nil {
+		return fmt.Errorf("patch rotationNonce: %w", err)
+	}
+	return nil
+}
+
+// theUserCredentialsShouldRotate waits for the rotation to be observed in the
+// status, verifies the secret key changed in place (access key stable on
+// RustFS), and checks live behavior: the new credentials authenticate while
+// the old ones are rejected with an auth error.
+func (s *suiteState) theUserCredentialsShouldRotate(ctx context.Context) error {
+	if s.rotationNonce == "" {
+		return fmt.Errorf("no rotation was triggered")
+	}
+	name := s.userCRs[len(s.userCRs)-1].name
+	if err := waitForCRField(ctx, "s3user", e2eNamespace, name, ".status.observedRotationNonce", s.rotationNonce, 5*time.Minute); err != nil {
+		return fmt.Errorf("observed rotation nonce: %w", err)
+	}
+	if err := waitForCRField(ctx, "s3user", e2eNamespace, name, ".status.lastAction", "ROTATE", 5*time.Minute); err != nil {
+		return fmt.Errorf("rotation last action: %w", err)
+	}
+	lastRotated, err := getCRField(ctx, "s3user", e2eNamespace, name, ".status.lastRotatedAt")
+	if err != nil {
+		return fmt.Errorf("rotation timestamp: %w", err)
+	}
+	if lastRotated == "" {
+		return fmt.Errorf("status.lastRotatedAt is empty")
+	}
+
+	newAccessKey, newSecretKey, err := s.userCredentials(ctx, name)
+	if err != nil {
+		return fmt.Errorf("post-rotation credentials: %w", err)
+	}
+	if newAccessKey != s.oldAccessKey {
+		return fmt.Errorf("access key changed during RustFS rotation: %q -> %q, want stable", s.oldAccessKey, newAccessKey)
+	}
+	if newSecretKey == "" {
+		return fmt.Errorf("rotated secret key is empty")
+	}
+	if newSecretKey == s.oldSecretKey {
+		return fmt.Errorf("secret key did not change during rotation")
+	}
+
+	return waitFor(ctx, 3*time.Minute, func(ctx context.Context) error {
+		// The new credentials must be recognized (a policy-less user may
+		// still be denied ListBuckets, but must not fail authentication).
+		outNew, errNew := runInAWSPodWithCredsOutput(ctx, newAccessKey, newSecretKey,
+			"aws", "--endpoint-url", "http://rustfs:9000", "s3api", "list-buckets")
+		if errNew != nil && isAuthFailure(outNew+errNew.Error()) {
+			return fmt.Errorf("rotated credentials rejected: %w\n%s", errNew, outNew)
+		}
+		// The old credentials must be rejected with an auth error.
+		outOld, errOld := runInAWSPodWithCredsOutput(ctx, s.oldAccessKey, s.oldSecretKey,
+			"aws", "--endpoint-url", "http://rustfs:9000", "s3api", "list-buckets")
+		if errOld == nil {
+			return fmt.Errorf("old credentials still accepted after rotation")
+		}
+		if !isAuthFailure(outOld + errOld.Error()) {
+			return fmt.Errorf("old credentials not yet rejected with an auth error, retrying: %w", errOld)
+		}
+		return nil
+	})
 }
 
 // --- template chain steps ---

@@ -60,6 +60,36 @@ func (c *MinioAdminClient) RemoveUser(ctx context.Context, accessKey string) err
 	return c.Client.RemoveUser(context.Background(), accessKey)
 }
 
+// ProvisionRotatedCredentials generates a new secret key for the existing
+// MinIO user without touching backend state. The access key (and therefore
+// the identifier) is stable across rotation; only the secret key changes.
+func (c *MinioAdminClient) ProvisionRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
+	accessKey := currentAccessKey
+	if accessKey == "" {
+		accessKey = identifier
+	}
+
+	secretKey, err := gopassword.Generate(64, 20, 0, true, true)
+	if err != nil {
+		return "", "", err
+	}
+
+	return accessKey, secretKey, nil
+}
+
+// ActivateRotatedCredentials updates the MinIO secret in place. Retrying with
+// the same values is idempotent. Policies attached to the user are preserved
+// by the server.
+func (c *MinioAdminClient) ActivateRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string, newAccessKey string, newSecretKey string) error {
+	return c.Client.AddUser(context.Background(), newAccessKey, newSecretKey)
+}
+
+// RevokeOldCredentials is a no-op for MinIO: the secret was updated in place
+// and there is nothing to revoke.
+func (c *MinioAdminClient) RevokeOldCredentials(ctx context.Context, identifier string, oldAccessKey string, newAccessKey string) error {
+	return nil
+}
+
 func (c *MinioAdminClient) PolicyExists(ctx context.Context, policyName string) (bool, error) {
 	policies, err := c.Client.ListCannedPolicies(context.Background())
 	if err != nil {

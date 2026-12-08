@@ -27,14 +27,24 @@ type S3ClientMockEnv struct {
 }
 
 type S3ClientMockSpy struct {
-	HealthCheckCalled       int
-	IsOnlineCalled          int
-	BucketExistsCalled      int
-	MakeBucketCalled        int
-	RemoveBucketCalled      int
-	MakeUserCalled          int
-	UserExistsCalled        int
-	RemoveUserCalled        int
+	HealthCheckCalled  int
+	IsOnlineCalled     int
+	BucketExistsCalled int
+	MakeBucketCalled   int
+	RemoveBucketCalled int
+	MakeUserCalled     int
+	UserExistsCalled   int
+	RemoveUserCalled   int
+	ProvisionCalled    int
+	ActivateCalled     int
+	RevokeCalled       int
+	// LastRevokeOldAccessKey and LastRevokeNewAccessKey record the arguments
+	// of the most recent RevokeOldCredentials call.
+	LastRevokeOldAccessKey string
+	LastRevokeNewAccessKey string
+	// RevokeErr, when non-nil, is returned by RevokeOldCredentials to
+	// simulate a backend revocation failure.
+	RevokeErr               error
 	PolicyExistsCalled      int
 	MakePolicyCalled        int
 	UpdatePolicyCalled      int
@@ -184,6 +194,39 @@ func (c *S3AdminClientMocked) RemoveUser(ctx context.Context, accessKey string) 
 		return fmt.Errorf("user does not exist")
 	}
 	return nil
+}
+
+func (c *S3AdminClientMocked) ProvisionRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string) (string, string, error) {
+	c.S3ClientMockSpy.ProvisionCalled++
+	if !c.CheckServerValid() {
+		return "", "", fmt.Errorf("invalid server")
+	}
+	accessKey := currentAccessKey
+	if accessKey == "" {
+		accessKey = identifier
+	}
+	if accessKey == "" {
+		return "", "", fmt.Errorf("missing identifier for rotation")
+	}
+	return accessKey, "mocked-rotated-secret-key", nil
+}
+
+func (c *S3AdminClientMocked) ActivateRotatedCredentials(ctx context.Context, identifier string, currentAccessKey string, newAccessKey string, newSecretKey string) error {
+	c.S3ClientMockSpy.ActivateCalled++
+	if !c.CheckServerValid() {
+		return fmt.Errorf("invalid server")
+	}
+	return nil
+}
+
+func (c *S3AdminClientMocked) RevokeOldCredentials(ctx context.Context, identifier string, oldAccessKey string, newAccessKey string) error {
+	c.S3ClientMockSpy.RevokeCalled++
+	c.S3ClientMockSpy.LastRevokeOldAccessKey = oldAccessKey
+	c.S3ClientMockSpy.LastRevokeNewAccessKey = newAccessKey
+	if !c.CheckServerValid() {
+		return fmt.Errorf("invalid server")
+	}
+	return c.S3ClientMockSpy.RevokeErr
 }
 
 func (c *S3AdminClientMocked) PolicyExists(ctx context.Context, policyName string) (bool, error) {

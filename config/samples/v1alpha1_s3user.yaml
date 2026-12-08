@@ -11,3 +11,6 @@ spec:
     namespace: default
   policyRefs:
     - s3policy-sample
+  # Set rotationNonce to a new value to rotate the user credentials.
+  # The operator updates the <name>-s3creds secret in place.
+  # rotationNonce: "2026-12-08T15:00:00Z"
