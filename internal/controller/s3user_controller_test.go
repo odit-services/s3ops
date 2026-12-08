@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -487,11 +488,14 @@ var _ = Describe("S3User Controller", Ordered, func() {
 					Expect(string(rotatedSecret.Data["secretKey"])).ToNot(BeEmpty())
 					Expect(string(rotatedSecret.Data["secretKey"])).ToNot(Equal(initialSecretKey))
 				})
-				It("should record the applied nonce in the secret and clear pending keys", func() {
+				It("should record the applied nonce and old key in the secret and clear pending keys", func() {
 					Expect(string(rotatedSecret.Data["appliedRotationNonce"])).To(Equal("rotate-1"))
+					Expect(string(rotatedSecret.Data["appliedOldAccessKey"])).To(Equal("test-s3-user-rotate"))
 					Expect(rotatedSecret.Data).ToNot(HaveKey("pendingAccessKey"))
 					Expect(rotatedSecret.Data).ToNot(HaveKey("pendingSecretKey"))
 					Expect(rotatedSecret.Data).ToNot(HaveKey("pendingRotationNonce"))
+					Expect(rotatedSecret.Data).ToNot(HaveKey("pendingOldAccessKey"))
+					Expect(rotatedSecret.Data).ToNot(HaveKey("provisioningRotationNonce"))
 				})
 				It("Should provision, activate and revoke exactly once", func() {
 					Expect(s3MockSpy.ProvisionCalled).To(Equal(1))
@@ -740,6 +744,284 @@ var _ = Describe("S3User Controller", Ordered, func() {
 					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
 					Expect(s3MockSpy.ProvisionCalled).To(Equal(1))
 					Expect(s3User.Status.ObservedRotationNonce).To(Equal("rotate-at-create"))
+				})
+			})
+
+			When("the backend switch committed but revocation was interrupted", func() {
+				var err error
+				var s3User s3oditservicesv1alpha1.S3User
+				nameSpacedName := types.NamespacedName{
+					Name:      "test-s3-user-rotate-crash",
+					Namespace: "default",
+				}
+				BeforeAll(func() {
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					s3User = s3oditservicesv1alpha1.S3User{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      nameSpacedName.Name,
+							Namespace: nameSpacedName.Namespace,
+						},
+						Spec: s3oditservicesv1alpha1.S3UserSpec{
+							ServerRef: s3oditservicesv1alpha1.ServerReference{
+								Name:      s3Server.Name,
+								Namespace: s3Server.Namespace,
+							},
+						},
+					}
+					Expect(k8sClient.Create(ctx, &s3User)).To(Succeed())
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					s3MockEnv.ExistingUsers = append(s3MockEnv.ExistingUsers, string(secret.Data["accessKey"]))
+
+					// Simulate a crash between commit and revoke: the active
+					// keys are already the new ones, pending is kept, the
+					// old key was never revoked.
+					secret.Data["accessKey"] = []byte("committed-ak")
+					secret.Data["secretKey"] = []byte("committed-sk")
+					secret.Data["appliedRotationNonce"] = []byte("rotate-crash")
+					secret.Data["appliedRotatedAt"] = []byte("2026-12-08T13:00:00Z")
+					secret.Data["appliedOldAccessKey"] = []byte("orig-ak")
+					secret.Data["pendingAccessKey"] = []byte("committed-ak")
+					secret.Data["pendingSecretKey"] = []byte("committed-sk")
+					secret.Data["pendingRotationNonce"] = []byte("rotate-crash")
+					secret.Data["pendingOldAccessKey"] = []byte("orig-ak")
+					Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+					s3User.Spec.RotationNonce = "rotate-crash"
+					Expect(k8sClient.Update(ctx, &s3User)).To(Succeed())
+
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+				})
+
+				It("Should not return an error", func() {
+					Expect(err).ToNot(HaveOccurred())
+				})
+				It("Should revoke the persisted old key, not the active one", func() {
+					Expect(s3MockSpy.ProvisionCalled).To(Equal(0))
+					Expect(s3MockSpy.ActivateCalled).To(Equal(0))
+					Expect(s3MockSpy.RevokeCalled).To(Equal(1))
+					Expect(s3MockSpy.LastRevokeOldAccessKey).To(Equal("orig-ak"))
+					Expect(s3MockSpy.LastRevokeNewAccessKey).To(Equal("committed-ak"))
+				})
+				It("should finalize the rotation", func() {
+					Expect(s3User.Status.ObservedRotationNonce).To(Equal("rotate-crash"))
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					Expect(string(secret.Data["accessKey"])).To(Equal("committed-ak"))
+					Expect(secret.Data).ToNot(HaveKey("pendingRotationNonce"))
+				})
+			})
+
+			When("revoking the old credentials fails", func() {
+				var err error
+				var s3User s3oditservicesv1alpha1.S3User
+				nameSpacedName := types.NamespacedName{
+					Name:      "test-s3-user-rotate-revkfail",
+					Namespace: "default",
+				}
+				BeforeAll(func() {
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					s3User = s3oditservicesv1alpha1.S3User{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      nameSpacedName.Name,
+							Namespace: nameSpacedName.Namespace,
+						},
+						Spec: s3oditservicesv1alpha1.S3UserSpec{
+							ServerRef: s3oditservicesv1alpha1.ServerReference{
+								Name:      s3Server.Name,
+								Namespace: s3Server.Namespace,
+							},
+							RotationNonce: "rotate-revkfail",
+						},
+					}
+					Expect(k8sClient.Create(ctx, &s3User)).To(Succeed())
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					s3MockEnv.ExistingUsers = append(s3MockEnv.ExistingUsers, string(secret.Data["accessKey"]))
+
+					s3MockSpy = mocks.S3ClientMockSpy{RevokeErr: errors.New("revoke boom")}
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+				})
+
+				It("Should return an error", func() {
+					Expect(err).To(HaveOccurred())
+				})
+				It("should keep pending credentials and the committed switch", func() {
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					Expect(string(secret.Data["pendingRotationNonce"])).To(Equal("rotate-revkfail"))
+					Expect(string(secret.Data["appliedRotationNonce"])).To(Equal("rotate-revkfail"))
+					Expect(string(secret.Data["secretKey"])).To(Equal("mocked-rotated-secret-key"))
+					Expect(s3User.Status.ObservedRotationNonce).To(BeEmpty())
+				})
+				It("Should resume at revocation without provisioning again", func() {
+					s3MockSpy.RevokeErr = nil
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+					Expect(s3MockSpy.ProvisionCalled).To(Equal(1))
+					Expect(s3MockSpy.RevokeCalled).To(Equal(2))
+					Expect(s3User.Status.ObservedRotationNonce).To(Equal("rotate-revkfail"))
+				})
+			})
+
+			When("a stale pending rotation exists and a new nonce is requested", func() {
+				var err error
+				var s3User s3oditservicesv1alpha1.S3User
+				nameSpacedName := types.NamespacedName{
+					Name:      "test-s3-user-rotate-stale",
+					Namespace: "default",
+				}
+				BeforeAll(func() {
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					s3User = s3oditservicesv1alpha1.S3User{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      nameSpacedName.Name,
+							Namespace: nameSpacedName.Namespace,
+						},
+						Spec: s3oditservicesv1alpha1.S3UserSpec{
+							ServerRef: s3oditservicesv1alpha1.ServerReference{
+								Name:      s3Server.Name,
+								Namespace: s3Server.Namespace,
+							},
+						},
+					}
+					Expect(k8sClient.Create(ctx, &s3User)).To(Succeed())
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					s3MockEnv.ExistingUsers = append(s3MockEnv.ExistingUsers, string(secret.Data["accessKey"]))
+
+					// Stale pending from an older, never-finished rotation.
+					secret.Data["pendingAccessKey"] = []byte("stale-ak")
+					secret.Data["pendingSecretKey"] = []byte("stale-sk")
+					secret.Data["pendingRotationNonce"] = []byte("stale-nonce")
+					Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+					s3User.Spec.RotationNonce = "fresh-nonce"
+					Expect(k8sClient.Update(ctx, &s3User)).To(Succeed())
+
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+				})
+
+				It("Should not return an error", func() {
+					Expect(err).ToNot(HaveOccurred())
+				})
+				It("Should complete the stale rotation first without provisioning", func() {
+					Expect(s3MockSpy.ProvisionCalled).To(Equal(0))
+					Expect(s3User.Status.ObservedRotationNonce).To(Equal("stale-nonce"))
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					Expect(string(secret.Data["accessKey"])).To(Equal("stale-ak"))
+				})
+			})
+
+			When("the nonce is cleared while a rotation is pending", func() {
+				var err error
+				var s3User s3oditservicesv1alpha1.S3User
+				nameSpacedName := types.NamespacedName{
+					Name:      "test-s3-user-rotate-clear",
+					Namespace: "default",
+				}
+				BeforeAll(func() {
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					s3User = s3oditservicesv1alpha1.S3User{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      nameSpacedName.Name,
+							Namespace: nameSpacedName.Namespace,
+						},
+						Spec: s3oditservicesv1alpha1.S3UserSpec{
+							ServerRef: s3oditservicesv1alpha1.ServerReference{
+								Name:      s3Server.Name,
+								Namespace: s3Server.Namespace,
+							},
+						},
+					}
+					Expect(k8sClient.Create(ctx, &s3User)).To(Succeed())
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(err).ToNot(HaveOccurred())
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+
+					secret := &corev1.Secret{}
+					Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      s3User.Status.SecretRef,
+						Namespace: s3User.Namespace,
+					}, secret)).To(Succeed())
+					s3MockEnv.ExistingUsers = append(s3MockEnv.ExistingUsers, string(secret.Data["accessKey"]))
+
+					secret.Data["pendingAccessKey"] = []byte("pending-ak")
+					secret.Data["pendingSecretKey"] = []byte("pending-sk")
+					secret.Data["pendingRotationNonce"] = []byte("pending-nonce")
+					Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+
+					// The nonce stays empty: the pending transaction must
+					// still be completed, never rolled back silently.
+					s3MockSpy = mocks.S3ClientMockSpy{}
+					_, err = testReconciler.Reconcile(ctx, ctrl.Request{
+						NamespacedName: nameSpacedName,
+					})
+					Expect(k8sClient.Get(ctx, nameSpacedName, &s3User)).To(Succeed())
+				})
+
+				It("Should not return an error", func() {
+					Expect(err).ToNot(HaveOccurred())
+				})
+				It("Should complete the pending rotation", func() {
+					Expect(s3MockSpy.ProvisionCalled).To(Equal(0))
+					Expect(s3MockSpy.ActivateCalled).To(Equal(1))
+					Expect(s3User.Status.ObservedRotationNonce).To(Equal("pending-nonce"))
 				})
 			})
 		})

@@ -27,24 +27,24 @@ type S3ClientMockEnv struct {
 }
 
 type S3ClientMockSpy struct {
-	HealthCheckCalled       int
-	IsOnlineCalled          int
-	BucketExistsCalled      int
-	MakeBucketCalled        int
-	RemoveBucketCalled      int
-	MakeUserCalled          int
-	UserExistsCalled        int
-	RemoveUserCalled        int
-	ProvisionCalled         int
-	ActivateCalled          int
-	RevokeCalled            int
+	HealthCheckCalled  int
+	IsOnlineCalled     int
+	BucketExistsCalled int
+	MakeBucketCalled   int
+	RemoveBucketCalled int
+	MakeUserCalled     int
+	UserExistsCalled   int
+	RemoveUserCalled   int
+	ProvisionCalled    int
+	ActivateCalled     int
+	RevokeCalled       int
 	// LastRevokeOldAccessKey and LastRevokeNewAccessKey record the arguments
 	// of the most recent RevokeOldCredentials call.
 	LastRevokeOldAccessKey string
 	LastRevokeNewAccessKey string
 	// RevokeErr, when non-nil, is returned by RevokeOldCredentials to
 	// simulate a backend revocation failure.
-	RevokeErr error
+	RevokeErr               error
 	PolicyExistsCalled      int
 	MakePolicyCalled        int
 	UpdatePolicyCalled      int
