@@ -102,6 +102,20 @@ kubectl apply -k config/samples/
 kubectl delete -k config/samples/
 ```
 
+## E2E tests
+
+E2E tests provision a local Kind cluster with RustFS as the S3 backend and
+cover the happy paths of all controllers (S3Server, S3Bucket, S3Policy,
+S3User, plus the bucket `createUserFromTemplate` chain). IONOS is cloud-only
+with no local fake, so e2e runs against RustFS only.
+
+Prerequisites: `kind`, `kubectl` and `podman` (or `docker`).
+
+```sh
+make test-e2e
+# optionally: make test-e2e CONTAINER_RUNTIME=podman OPERATOR_IMAGE_TAG=my-tag
+```
+
 **Delete the APIs(CRDs) from the cluster:**
 
 ```sh
