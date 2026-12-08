@@ -128,6 +128,22 @@ func TestS3UserHappyPath(t *testing.T) {
 	must(t, s.theUserCredentialsShouldAuthenticate(ctx))
 }
 
+// TestS3UserCredentialRotation covers the S3User rotation path against the
+// shared RustFS instance: setting spec.rotationNonce rotates the secret key
+// in place. The access key stays stable, the status records the nonce, and
+// live checks prove the new credentials authenticate while the old ones are
+// rejected.
+func TestS3UserCredentialRotation(t *testing.T) {
+	ctx := context.Background()
+	s := newTestState(t, "rot")
+
+	must(t, s.iCreateARustFSServer(ctx))
+	must(t, s.iCreateAUser(ctx))
+	must(t, s.theUserShouldBecomeReady(ctx))
+	must(t, s.iRotateTheUserCredentials(ctx))
+	must(t, s.theUserCredentialsShouldRotate(ctx))
+}
+
 // TestBucketUserTemplateChain covers the bucket createUserFromTemplate
 // happy path: the operator auto-creates policy and user objects and the
 // generated user can write to and read from the new bucket.
