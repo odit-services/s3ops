@@ -38,6 +38,13 @@ type S3ClientMockSpy struct {
 	ProvisionCalled         int
 	ActivateCalled          int
 	RevokeCalled            int
+	// LastRevokeOldAccessKey and LastRevokeNewAccessKey record the arguments
+	// of the most recent RevokeOldCredentials call.
+	LastRevokeOldAccessKey string
+	LastRevokeNewAccessKey string
+	// RevokeErr, when non-nil, is returned by RevokeOldCredentials to
+	// simulate a backend revocation failure.
+	RevokeErr error
 	PolicyExistsCalled      int
 	MakePolicyCalled        int
 	UpdatePolicyCalled      int
@@ -214,10 +221,12 @@ func (c *S3AdminClientMocked) ActivateRotatedCredentials(ctx context.Context, id
 
 func (c *S3AdminClientMocked) RevokeOldCredentials(ctx context.Context, identifier string, oldAccessKey string, newAccessKey string) error {
 	c.S3ClientMockSpy.RevokeCalled++
+	c.S3ClientMockSpy.LastRevokeOldAccessKey = oldAccessKey
+	c.S3ClientMockSpy.LastRevokeNewAccessKey = newAccessKey
 	if !c.CheckServerValid() {
 		return fmt.Errorf("invalid server")
 	}
-	return nil
+	return c.S3ClientMockSpy.RevokeErr
 }
 
 func (c *S3AdminClientMocked) PolicyExists(ctx context.Context, policyName string) (bool, error) {
