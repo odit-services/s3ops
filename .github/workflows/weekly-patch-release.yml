@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 concurrency:
   group: weekly-patch-release
@@ -51,7 +52,30 @@ jobs:
           NEXT="$(echo "$LAST_VER" | awk -F. '{printf "%d.%d.%d", $1, $2, $3+1}')"
           echo "Creating patch release $NEXT"
           IMAGE="ghcr.io/odit-services/s3ops"
+          BRANCH="chore/release-prepare-${NEXT}"
+          # Skip if the tag already exists.
+          if git rev-parse -q --verify "refs/tags/${NEXT}" >/dev/null || git rev-parse -q --verify "refs/tags/v${NEXT}" >/dev/null; then
+            echo "Tag $NEXT already exists, skipping."
+            exit 0
+          fi
+          # Skip if a branch or open PR for this release already exists (idempotency for retries).
+          if git ls-remote --heads origin "$BRANCH" | grep -q "$BRANCH"; then
+            echo "Branch $BRANCH already exists, skipping."
+            exit 0
+          fi
+          if [ "$(gh pr list --head "$BRANCH" --state open --json number --jq 'length')" -gt 0 ]; then
+            echo "Open PR for $BRANCH already exists, skipping."
+            exit 0
+          fi
+          git checkout -B "$BRANCH" origin/main
+          # config/manager/kustomization.yaml is the source of truth;
+          # config/deployment/full.yaml is generated from it. Keep both in sync.
+          sed -i "s/newTag: .*/newTag: ${NEXT}/" config/manager/kustomization.yaml
           sed -i "s|image: ${IMAGE}:[^[:space:]]*|image: ${IMAGE}:${NEXT}|" config/deployment/full.yaml
+          if [ "$(grep -c "newTag: ${NEXT}" config/manager/kustomization.yaml)" -ne 1 ]; then
+            echo "Expected exactly one newTag update in kustomization.yaml, aborting."
+            exit 1
+          fi
           if [ "$(grep -c "image: ${IMAGE}:${NEXT}" config/deployment/full.yaml)" -ne 1 ]; then
             echo "Expected exactly one image reference to update, aborting."
             exit 1
@@ -59,8 +83,32 @@ jobs:
           USER_ID=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
           git config user.name "${APP_SLUG}[bot]"
           git config user.email "${USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git add config/deployment/full.yaml
+          git add config/manager/kustomization.yaml config/deployment/full.yaml
           git commit -m "chore(release): prepare ${NEXT}"
-          git push origin HEAD:main
+          git push origin "$BRANCH"
+          gh pr create --base main --head "$BRANCH" --title "chore(release): prepare ${NEXT}" --body "Automated patch release for dependency updates since ${LAST_TAG}. Updates image to ${NEXT}."
+          PR_NUMBER=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          echo "Created PR #$PR_NUMBER, enabling rebase auto-merge."
+          gh pr merge --auto --rebase "$PR_NUMBER"
+          # Wait for required checks (Lint Go code, test) and auto-merge (up to 30 min).
+          for i in $(seq 1 60); do
+            STATE=$(gh pr view "$PR_NUMBER" --json state --jq .state)
+            if [ "$STATE" = "MERGED" ]; then
+              break
+            fi
+            if [ "$STATE" = "CLOSED" ]; then
+              echo "PR #$PR_NUMBER was closed without merging, aborting."
+              exit 1
+            fi
+            sleep 30
+          done
+          STATE=$(gh pr view "$PR_NUMBER" --json state --jq .state)
+          if [ "$STATE" != "MERGED" ]; then
+            echo "PR #$PR_NUMBER was not merged in time (state: $STATE), aborting tag creation."
+            exit 1
+          fi
+          git fetch origin main:main --force
+          git checkout main
+          git pull --ff-only origin main
           git tag -a "$NEXT" -m "$NEXT"
           git push origin "$NEXT"
