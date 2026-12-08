@@ -114,9 +114,15 @@ test: manifests generate fmt vet envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test $$(go list ./... | grep -v /e2e) -coverprofile cover.out
 
 # Utilize Kind or modify the e2e tests to load the image locally, enabling compatibility with other vendors.
+# E2E tests run against a Kind cluster with RustFS as the S3 backend
+# (see test/e2e). IONOS is cloud-only and has no local fake, so it is not
+# covered by e2e tests.
+# Knobs: make test-e2e CONTAINER_RUNTIME=podman OPERATOR_IMAGE_TAG=my-tag
+CONTAINER_RUNTIME ?= auto
+OPERATOR_IMAGE_TAG ?=
 .PHONY: test-e2e  # Run the e2e tests against a Kind k8s instance that is spun up.
 test-e2e:
-	go test ./test/e2e/ -v -ginkgo.v
+	go test -tags=e2e ./test/e2e/ -count=1 -timeout=30m -v -container-runtime="$(CONTAINER_RUNTIME)" -operator-image-tag="$(OPERATOR_IMAGE_TAG)"
 
 .PHONY: lint
 lint: golangci-lint ## Run golangci-lint linter & yamllint

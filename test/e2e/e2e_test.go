@@ -1,122 +1,143 @@
-/*
-Copyright 2024.
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-*/
+//go:build e2e
 
 package e2e
 
 import (
+	"context"
 	"fmt"
-	"os/exec"
+	"os"
+	"testing"
 	"time"
-
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
-
-	"github.com/odit-services/s3ops/test/utils"
 )
 
-const namespace = "s3ops-system"
+// e2eSem is unused; tests run serially against the shared RustFS instance.
+var e2eSem chan struct{}
 
-var _ = Describe("controller", Ordered, func() {
-	BeforeAll(func() {
-		By("installing prometheus operator")
-		Expect(utils.InstallPrometheusOperator()).To(Succeed())
+// Shared setup results, computed once in TestMain.
+var (
+	testRuntime       string
+	testOperatorImage string
+	testRunID         string
+)
 
-		By("installing the cert-manager")
-		Expect(utils.InstallCertManager()).To(Succeed())
+func TestMain(m *testing.M) {
+	testRunID = fmt.Sprintf("%d", time.Now().Unix())
 
-		By("creating manager namespace")
-		cmd := exec.Command("kubectl", "create", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
+	ctx := context.Background()
+	if err := globalSetup(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "e2e setup:", err)
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
 
-	AfterAll(func() {
-		By("uninstalling the Prometheus manager bundle")
-		utils.UninstallPrometheusOperator()
+// globalSetup provisions the shared infrastructure once: kind cluster, image
+// registry, RustFS and the s3ops operator. Per-test CRs are created and
+// removed by the tests themselves.
+func globalSetup(ctx context.Context) error {
+	runtime, err := detectContainerRuntime(ctx)
+	if err != nil {
+		return err
+	}
+	testRuntime = runtime
 
-		By("uninstalling the cert-manager bundle")
-		utils.UninstallCertManager()
+	tag := *operatorImageTag
+	if tag == "" {
+		tag = fmt.Sprintf("e2e-%d", time.Now().Unix())
+	}
+	testOperatorImage = operatorImageBase + ":" + tag
 
-		By("removing manager namespace")
-		cmd := exec.Command("kubectl", "delete", "ns", namespace)
-		_, _ = utils.Run(cmd)
-	})
+	if err := ensureKindCluster(ctx); err != nil {
+		return err
+	}
+	if err := ensureLocalRegistry(ctx, testRuntime); err != nil {
+		return err
+	}
+	if err := deployRustFS(ctx); err != nil {
+		return err
+	}
+	return deployOperator(ctx)
+}
 
-	Context("Operator", func() {
-		It("should run successfully", func() {
-			var controllerPodName string
-			var err error
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
-			// projectimage stores the name of the image used in the example
-			var projectimage = "example.com/s3ops:v0.0.1"
+// TestS3ServerHappyPath covers the S3Server happy path: a server pointing at
+// the shared RustFS instance becomes online with state SUCCESS.
+func TestS3ServerHappyPath(t *testing.T) {
+	ctx := context.Background()
+	s := newTestState(t, "srv")
 
-			By("building the manager(Operator) image")
-			cmd := exec.Command("make", "docker-build", fmt.Sprintf("IMG=%s", projectimage))
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	must(t, s.iCreateARustFSServer(ctx))
+	must(t, s.theServerShouldBecomeOnline(ctx))
+}
 
-			By("loading the the manager(Operator) image on Kind")
-			err = utils.LoadImageToKindClusterWithName(projectimage)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+// TestS3BucketHappyPath covers the S3Bucket happy path with a fixed bucket
+// name: the bucket is created in RustFS and the connection secret is rendered.
+func TestS3BucketHappyPath(t *testing.T) {
+	ctx := context.Background()
+	s := newTestState(t, "bkt")
 
-			By("installing CRDs")
-			cmd = exec.Command("make", "install")
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+	must(t, s.iCreateARustFSServer(ctx))
+	must(t, s.iCreateABucketWithAFixedName(ctx))
+	must(t, s.theBucketShouldBecomeReady(ctx))
+	must(t, s.theBucketShouldExistInRustFS(ctx))
+	must(t, s.theBucketSecretShouldExist(ctx))
+}
 
-			By("deploying the controller-manager")
-			cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", projectimage))
-			_, err = utils.Run(cmd)
-			ExpectWithOffset(1, err).NotTo(HaveOccurred())
+// TestS3BucketNameGeneration covers the generated bucket name path: without
+// disableNameGeneration the controller derives the name and stores it in
+// status.name.
+func TestS3BucketNameGeneration(t *testing.T) {
+	ctx := context.Background()
+	s := newTestState(t, "gen")
 
-			By("validating that the controller-manager pod is running as expected")
-			verifyControllerUp := func() error {
-				// Get pod name
+	must(t, s.iCreateARustFSServer(ctx))
+	must(t, s.iCreateABucketWithAGeneratedName(ctx))
+	must(t, s.theBucketShouldBecomeReady(ctx))
+	must(t, s.theBucketShouldExistInRustFS(ctx))
+}
 
-				cmd = exec.Command("kubectl", "get",
-					"pods", "-l", "control-plane=controller-manager",
-					"-o", "go-template={{ range .items }}"+
-						"{{ if not .metadata.deletionTimestamp }}"+
-						"{{ .metadata.name }}"+
-						"{{ \"\\n\" }}{{ end }}{{ end }}",
-					"-n", namespace,
-				)
+// TestS3PolicyHappyPath covers the S3Policy happy path including an update of
+// the policy content.
+func TestS3PolicyHappyPath(t *testing.T) {
+	ctx := context.Background()
+	s := newTestState(t, "pol")
 
-				podOutput, err := utils.Run(cmd)
-				ExpectWithOffset(2, err).NotTo(HaveOccurred())
-				podNames := utils.GetNonEmptyLines(string(podOutput))
-				if len(podNames) != 1 {
-					return fmt.Errorf("expect 1 controller pods running, but got %d", len(podNames))
-				}
-				controllerPodName = podNames[0]
-				ExpectWithOffset(2, controllerPodName).Should(ContainSubstring("controller-manager"))
+	must(t, s.iCreateARustFSServer(ctx))
+	must(t, s.iCreateAPolicy(ctx))
+	must(t, s.thePolicyShouldBecomeReady(ctx))
+	must(t, s.iUpdateThePolicyContent(ctx))
+	must(t, s.thePolicyShouldBecomeReady(ctx))
+}
 
-				// Validate pod status
-				cmd = exec.Command("kubectl", "get",
-					"pods", controllerPodName, "-o", "jsonpath={.status.phase}",
-					"-n", namespace,
-				)
-				status, err := utils.Run(cmd)
-				ExpectWithOffset(2, err).NotTo(HaveOccurred())
-				if string(status) != "Running" {
-					return fmt.Errorf("controller pod in %s status", status)
-				}
-				return nil
-			}
-			EventuallyWithOffset(1, verifyControllerUp, time.Minute, time.Second).Should(Succeed())
+// TestS3UserHappyPath covers the S3User happy path: a user is created, its
+// credentials secret is rendered and the credentials authenticate against
+// RustFS.
+func TestS3UserHappyPath(t *testing.T) {
+	ctx := context.Background()
+	s := newTestState(t, "usr")
 
-		})
-	})
-})
+	must(t, s.iCreateARustFSServer(ctx))
+	must(t, s.iCreateAUser(ctx))
+	must(t, s.theUserShouldBecomeReady(ctx))
+	must(t, s.theUserCredentialsShouldAuthenticate(ctx))
+}
+
+// TestBucketUserTemplateChain covers the bucket createUserFromTemplate
+// happy path: the operator auto-creates policy and user objects and the
+// generated user can write to and read from the new bucket.
+func TestBucketUserTemplateChain(t *testing.T) {
+	ctx := context.Background()
+	s := newTestState(t, "chn")
+
+	must(t, s.iCreateARustFSServer(ctx))
+	must(t, s.iCreateABucketWithUserTemplate(ctx))
+	must(t, s.theBucketShouldBecomeReady(ctx))
+	must(t, s.theTemplatedPolicyAndUserShouldBecomeReady(ctx))
+	must(t, s.theGeneratedUserShouldWriteAndRead(ctx))
+}
