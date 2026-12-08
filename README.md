@@ -24,8 +24,10 @@ A kubernetes operator to manage S3 resources.
       so a retry resumes instead of provisioning again; the completed switch is
       recorded as `applied*` keys, so a lost status update only repairs the
       status (`status.observedRotationNonce`/`status.lastRotatedAt`) instead of
-      rotating again. The user identifier stays stable; on IONOS the access key
-      changes (S3 keys are immutable), on MinIO/RustFS only the secret key changes.
+      rotating again. Clearing `spec.rotationNonce` prevents new rotations
+      (an in-flight one still completes); the user identifier stays stable.
+      On IONOS the access key changes (S3 keys are immutable),
+      on MinIO/RustFS only the secret key changes.
 
 ### Supported Backends
 
