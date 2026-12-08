@@ -28,6 +28,7 @@ const (
 	ActionCreate  = "CREATE"
 	ActionUpdate  = "UPDATE"
 	ActionDelete  = "DELETE"
+	ActionRotate  = "ROTATE"
 )
 
 type ServerReference struct {

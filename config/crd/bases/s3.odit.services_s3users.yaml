@@ -57,6 +57,14 @@ spec:
                 items:
                   type: string
                 type: array
+              rotationNonce:
+                description: |-
+                  RotationNonce triggers a credential rotation when changed to a value
+                  that differs from status.observedRotationNonce.
+                  Set it to a new value (e.g. a timestamp) to rotate the accessKey/secretKey
+                  stored in the user secret. The operator updates the secret in place and
+                  records the nonce in status.observedRotationNonce on success.
+                type: string
               serverRef:
                 properties:
                   name:
@@ -82,6 +90,10 @@ spec:
               lastMessage:
                 type: string
               lastReconcileTime:
+                type: string
+              lastRotatedAt:
+                type: string
+              observedRotationNonce:
                 type: string
               providerMeta:
                 type: string
