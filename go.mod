@@ -9,7 +9,7 @@ require (
 	github.com/minio/madmin-go v1.7.5
 	github.com/minio/minio-go/v7 v7.4.1
 	github.com/onsi/ginkgo/v2 v2.35.0
-	github.com/onsi/gomega v1.44.0
+	github.com/onsi/gomega v1.45.0
 	github.com/sethvargo/go-password v0.4.0
 	go.uber.org/zap v1.28.0
 	k8s.io/api v0.37.3
