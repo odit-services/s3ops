@@ -4,7 +4,7 @@ import (
 	"context"
 
 	gonanoid "github.com/matoous/go-nanoid/v2"
-	"github.com/minio/madmin-go"
+	"github.com/minio/madmin-go/v4"
 	gopassword "github.com/sethvargo/go-password/password"
 )
 
@@ -117,5 +117,9 @@ func (c *MinioAdminClient) RemovePolicy(ctx context.Context, policyName string) 
 }
 
 func (c *MinioAdminClient) ApplyPolicyToUser(ctx context.Context, policyName string, accessKey string) error {
-	return c.Client.SetPolicy(context.Background(), policyName, accessKey, false)
+	_, err := c.Client.AttachPolicy(ctx, madmin.PolicyAssociationReq{
+		Policies: []string{policyName},
+		User:     accessKey,
+	})
+	return err
 }
