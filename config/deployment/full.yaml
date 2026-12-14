@@ -889,7 +889,7 @@ spec:
         env:
         - name: ENABLE_CROSS_NAMESPACE_VALIDATION
           value: "false"
-        image: ghcr.io/odit-services/s3ops:0.20.0
+        image: ghcr.io/odit-services/s3ops:0.20.1
         name: manager
         resources:
           limits:
